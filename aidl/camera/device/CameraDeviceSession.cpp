@@ -10,6 +10,7 @@
 #include "CameraDeviceSession.h"
 
 #include <SamsungCameraModule.h>
+#include <VendorTagDescriptor.h>
 #include <aidl/android/hardware/camera/device/ErrorMsg.h>
 #include <aidl/android/hardware/camera/device/ShutterMsg.h>
 #include <aidlcommonsupport/NativeHandle.h>
@@ -29,6 +30,7 @@ using ::aidl::android::hardware::camera::device::ShutterMsg;
 using ::aidl::android::hardware::camera::device::StreamType;
 using ::aidl::android::hardware::graphics::common::BufferUsage;
 using ::android::hardware::camera::common::helper::SamsungCameraModule;
+using ::android::hardware::camera::common::helper::VendorTagDescriptor;
 
 // Size of request metadata fast message queue. Change to 0 to always use hwbinder buffer.
 static constexpr int32_t CAMERA_REQUEST_METADATA_QUEUE_SIZE = 1 << 20 /* 1MB */;
@@ -914,11 +916,41 @@ ndk::ScopedAStatus CameraDeviceSession::configureStreams(
             mDevice->ops->reserved[0]);
     if (setParameters != nullptr) {
         setParameters(mDevice, highFps ? "samsungcamera=true" : "samsungcamera=false");
+        if (highFps) {
+            std::string fpsParam = "recording-fps=" + std::to_string(fpsRange.data.i32[1]);
+            setParameters(mDevice, fpsParam.c_str());
+        } else {
+            setParameters(mDevice, "recording-fps=0");
+        }
     }
     if (highFps) {
         sessionParams = paramBuffer;
-        sessionParams.update(0x80ca0050 /* recordingMaxFps */, &fpsRange.data.i32[1], 1);
-        sessionParams.update(0x80ca0051 /* recordingMinFps */, &fpsRange.data.i32[0], 1);
+        sp<VendorTagDescriptor> vendorTags = VendorTagDescriptor::getGlobalVendorTagDescriptor();
+        auto findInt32VendorTag = [&](const char* name) -> uint32_t {
+            if (vendorTags == nullptr) return 0;
+            const int tagCount = vendorTags->getTagCount();
+            if (tagCount <= 0) return 0;
+            std::vector<uint32_t> tags(tagCount);
+            vendorTags->getTagArray(tags.data());
+            uint32_t fallbackTag = 0;
+            for (uint32_t tag : tags) {
+                const char* tagName = vendorTags->getTagName(tag);
+                if (tagName == nullptr || strcmp(tagName, name) != 0) continue;
+                if (vendorTags->getTagType(tag) != TYPE_INT32) continue;
+                const char* sectionName = vendorTags->getSectionName(tag);
+                if (sectionName != nullptr && strcmp(sectionName, "samsung.android.control") == 0) {
+                    return tag;
+                }
+                if (fallbackTag == 0) fallbackTag = tag;
+            }
+            return fallbackTag;
+        };
+        if (uint32_t tag = findInt32VendorTag("recordingMaxFps"); tag != 0) {
+            sessionParams.update(tag, &fpsRange.data.i32[1], 1);
+        }
+        if (uint32_t tag = findInt32VendorTag("recordingMinFps"); tag != 0) {
+            sessionParams.update(tag, &fpsRange.data.i32[0], 1);
+        }
         stream_list.session_parameters = sessionParams.getAndLock();
     }
 
